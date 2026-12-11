@@ -86,7 +86,7 @@ Note: `volcano-config.yaml` comes with `volcano init javascript` (with or withou
 
 **Hard rules:**
 - Function handlers live ONLY under `volcano/functions/`.
-- Migrations live ONLY under `volcano/migrations/`.
+- Migrations live ONLY under `volcano/migrations/` (one level of `<database>/` directories when the project has several databases).
 - Shared code that functions import at runtime uses the `_`-prefix convention (`_shared/`, `_lib/`) so the scanner skips it as a function candidate but the packager bundles it.
 - `volcano-config.yaml` is the declarative config for the full project (project settings, databases, variables, buckets/policies, realtime, auth, functions/schedulers, frontends) — see "volcano-config.yaml" below, not just buckets and function visibility.
 
@@ -342,10 +342,18 @@ Never hardcode secrets in handler code.
 ## Migrations & Row-Level Security
 
 ### Migration conventions
-- **Location:** `volcano/migrations/` (no subdirectories).
-- **Filename:** `NNN_description.sql` — numeric prefix for alphabetical ordering (e.g., `001_init.sql`, `002_add_posts.sql`). Ordering is alphabetical; the numeric prefix is a convention, not enforced.
+- **Location:** `volcano/migrations/` for a project with one database. With
+  several databases, put each database's files in
+  `volcano/migrations/<database>/`, one level deep, and nothing at the top
+  level.
+- **Filename:** `NNN_description.sql` — numeric prefix for ordering (e.g., `001_init.sql`, `002_add_posts.sql`). Files run in byte order of their names; the numeric prefix is a convention, not enforced. A project exported from Volcano starts with `000_baseline.sql`: number later files `001_` and up, never `0001_`, which sorts before it.
 - **Dependencies:** assign prefixes in dependency order. Create each referenced table before its SQL helper, and the helper before any policy that calls it.
-- **Idempotency:** use `CREATE TABLE IF NOT EXISTS`, `DROP POLICY IF EXISTS` before `CREATE POLICY`, and `CREATE OR REPLACE FUNCTION`.
+- **Tracked runs apply each file once.** `volcano deploy --with-migrations`
+  (CLI 0.79.0+), `volcano databases migration apply -d <database>`, and a Git
+  push with `apply_migrations` on record each file in the database's migration
+  history and skip it next time. Never edit an applied file: a run that finds
+  it changed fails with `checksum_mismatch`; add a new file instead.
+- **Idempotency:** still use `CREATE TABLE IF NOT EXISTS`, `DROP POLICY IF EXISTS` before `CREATE POLICY`, and `CREATE OR REPLACE FUNCTION`, so the untracked commands (`volcano migrations deploy`, `migration up`) and CLIs before 0.79.0, which apply every file again, stay safe.
 - **One statement per file:** `volcano migrations deploy` executes each file as a single SQL
   statement — it does not split on `;` or batch multiple statements, and
   rejects a multi-statement body outright (`ERROR: Multiple statements are
@@ -372,17 +380,29 @@ Never hardcode secrets in handler code.
   the file runs again, Volcano drops the invalid index a failed build left
   under that name, and afterwards it checks the index is valid. A run refuses
   the marker on any other line, and an unnamed concurrent index, with
-  `invalid_file`. Only tracked runs honor the marker; the CLI's migration
-  commands are not tracked runs and ignore it. See
+  `invalid_file`. Only tracked runs honor the marker; the untracked commands
+  (`volcano migrations deploy`, `migration up`) ignore it. See
   [Run a statement outside a transaction](https://docs.volcano.dev/platform/guides/migrations#run-a-statement-outside-a-transaction).
 
 **Deploy:**
 ```sh
-volcano migrations deploy --all -d app
+volcano databases migration apply -d app     # tracked: applies only pending files
+volcano databases migration status -d app    # which files the history records
 ```
-`volcano deploy --with-migrations` applies them as part of a whole-project
-deploy. Neither command tracks which files already ran: every run applies
-every file again, so keep each one safe to re-run.
+`volcano deploy --with-migrations` applies them in tracked runs as part of a
+whole-project deploy (CLI 0.79.0+; earlier CLIs apply every file again). A
+database migrated before without tracking already reflects its files: record
+them with `volcano databases migration baseline -d app --all` before the
+first tracked run, or the run applies them again. `volcano migrations deploy
+--all -d app` runs every file directly, without tracking.
+
+A project deployed from GitHub with `apply_migrations` on applies new files on
+each push, before it deploys code; a failed file deploys nothing, and
+`volcano git deploy` names it. Importing a repository with migrations on
+creates its databases and applies the files, from `volcano/migrations` or,
+when that holds none, `supabase/migrations`. Exporting a project to GitHub
+writes each database's schema as `000_baseline.sql`, already recorded as
+applied.
 
 ### Auth helper functions
 
@@ -733,7 +753,7 @@ this order, and suggest upgrading the CLI in `Next:`:
 
 ```sh
 volcano variables deploy
-volcano migrations deploy --all -d app     # only when migrations need applying
+volcano migrations deploy --all -d app     # only when migrations need applying (untracked)
 volcano functions deploy --all
 volcano durable deploy --all               # only when the manifest declares kind: durable
 # 0.45.x only, once per frontend (Next.js starter layout shown):
@@ -755,7 +775,7 @@ step the project has nothing for:
 | Step | Reads | Same as |
 |---|---|---|
 | variables | `volcano/volcano.env`, or the manifest's `variables` sections | `volcano variables deploy` |
-| migrations | `volcano/migrations/*.sql`, only with `--with-migrations` | `volcano migrations deploy --all -d app` |
+| migrations | `volcano/migrations/`, only with `--with-migrations`; tracked runs on CLI 0.79.0+ | `volcano databases migration apply -d app` |
 | functions | standard functions in `volcano/functions/` | `volcano functions deploy --all` |
 | durable | functions the manifest marks `kind: durable` | `volcano durable deploy --all` |
 | frontends | frontends listed in `.volcano/source-layout.json` | `volcano frontends deploy --name web --path . --app-root web` for the Next.js starter (see below) |
@@ -781,8 +801,9 @@ visibility it sets.
   `volcano/volcano-config.yaml` while it declares durable functions the first
   manifest doesn't.
 - **A failed step stops the run.** The output names the steps that already ran
-  and the commands that finish the rest. Rerun without `--with-migrations` if
-  the migrations already applied.
+  and the commands that finish the rest. On CLI 0.79.0+ rerunning with
+  `--with-migrations` applies only files not yet applied; on older CLIs rerun
+  without it if the migrations already applied.
 - **Frontends come from `.volcano/source-layout.json`**, which `volcano init
   nextjs` creates from CLI 0.46.0 on. Each entry names a frontend, the
   directory to upload (`workspace`), and the Next.js app inside it
@@ -813,8 +834,9 @@ visibility it sets.
   timeout that long, or in the background, and read its output until it
   exits. Don't swap in `--no-wait` and poll `get`: a frontend whose redeploy
   fails keeps serving its previous build and still shows `active`, so only
-  the deploy's own wait reports the failure. Never rerun a deploy you stopped
-  mid-wait with `--with-migrations`; the migrations already ran.
+  the deploy's own wait reports the failure. On a CLI before 0.79.0, never
+  rerun a deploy you stopped mid-wait with `--with-migrations`; the migrations
+  already ran.
 
 Redeploy one piece with its own command from the "Same as" column. For a
 frontend whose deploy step failed, use the command `volcano deploy` prints,
@@ -825,7 +847,7 @@ line, `volcano frontends logs <name> --type build`, and
 build, and rerun `volcano deploy` without `--with-migrations`. A bare
 `volcano frontends deploy` names the frontend after the current directory and
 creates a second one. In the cloud, prefix each command with `cloud`, except
-migrations: `volcano cloud databases migration up --all -d <database>`.
+migrations: `volcano cloud databases migration apply -d <database>`.
 
 To seed a manifest from an existing project, run `volcano config pull` once
 before the first deploy. A pulled manifest has no `variables` section, so it
@@ -872,16 +894,18 @@ volcano cloud databases get <database>
 ```
 
 `-d` can be left out when the manifest's `databases:` section declares exactly
-one. Migrations are not tracked, so `--with-migrations` applies every file to
-the cloud database again; only pass it when the files are safe to re-run
-there.
+one. On CLI 0.79.0+ `--with-migrations` applies the files in tracked runs,
+so each file runs once; a cloud database migrated before without tracking
+needs `volcano cloud databases migration baseline -d <database> --all`
+first. Older CLIs apply every file again; only pass it there when the files
+are safe to re-run.
 
 A project that deploys code from a connected Git repository is refused before
 anything changes. Push to deploy code, and deploy the rest with:
 
 ```sh
 volcano cloud variables deploy -f volcano/cloud.env
-volcano cloud databases migration up --all -d <database>   # only when migrations need applying
+volcano cloud databases migration apply -d <database>   # only when migrations need applying
 volcano cloud config deploy
 ```
 
@@ -1096,7 +1120,7 @@ the CLI, a missing command), file it after the task with `volcano-feedback`.
 - Each deployed function was smoke-tested, not just deployed — `volcano functions invoke <name>` (runs as the local user) for a basic check, and the SDK recipe for multi-user/RLS isolation (see "Verify a local deploy").
 - Function handlers exist under `volcano/functions/` and each exports `handler`.
 - Shared code uses `_`-prefix directories (`_shared/`, `_lib/`).
-- `volcano/migrations/` contains `.sql` files with numeric-prefix alphabetical naming, each with exactly one SQL statement (no `BEGIN`/`COMMIT`, no multiple `;`-terminated statements in one file).
+- `volcano/migrations/` (or `volcano/migrations/<database>/` per database) contains `.sql` files with numeric-prefix naming, each with exactly one SQL statement (no `BEGIN`/`COMMIT`, no multiple `;`-terminated statements in one file).
 - RLS policies use `auth.uid()` (with schema prefix), not bare `uid()`.
 - `volcano-config.yaml` (if present) has `version: 1`. There is no minimum
   section requirement — a manifest can declare only `variables`, only
